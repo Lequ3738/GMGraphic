@@ -96,6 +96,9 @@ struct texture_atlas
 	// 当前的边带写入策略（ATLAS_BAND_* 位组合），add_image 时快照进各子图
 	static uint texture_amplify_mask;
 
+	// 逐帧边带写入策略，按帧序与 texture_amplify_mask 对应；为空表示所有帧共用 texture_amplify_mask
+	static std::vector<uint> texture_amplify_mask_frames;
+
 	/// 创建新的纹理图集。size: 256/512/1024/2048；id: game_texture_atlas 的 ID。
 	texture_atlas(uint size, uint id);
 
@@ -187,4 +190,5 @@ exp_real texture_atlas_set_amplificate(gm_real ampl);
 exp_real texture_atlas_get_amplificate();
 exp_real texture_atlas_set_amplificate_mask(gm_real mask);
 exp_real texture_atlas_get_amplificate_mask();
+exp_real texture_atlas_set_amplificate_mask_frames(gm_real list);
 exp_real texture_atlas_set_origin(gm_real id, gm_real x, gm_real y);

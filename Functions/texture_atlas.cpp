@@ -12,6 +12,7 @@ uint texture_atlas_id_position = 1,
 enum class file_type { gmspr, png };
 
 uint texture_atlas::texture_amplify_mask = 0;
+std::vector<uint> texture_atlas::texture_amplify_mask_frames;
 
 texture_atlas::texture_atlas(uint size, uint id)
 {
@@ -283,6 +284,11 @@ int texture_atlas::add_image(gm::sprite& spr)
 			game_textures[atlas_texture_id] = atlas_images->frames[i].get();
 			atlas_texture_id++;
 
+			// 逐帧 mask 列表比帧数短时，多出的帧回落 texture_amplify_mask
+			uint mask = texture_amplify_mask;
+			if (i < texture_amplify_mask_frames.size())
+				mask = texture_amplify_mask_frames[i];
+
 			copy_image_rect rect = {
 				.draw_x = img_x, .draw_y = img_y,
 				.texture_width = tx, .texture_height = ty,
@@ -292,7 +298,7 @@ int texture_atlas::add_image(gm::sprite& spr)
 				.image_width = spr.width, .image_height = spr.height,
 
 				.is_rotated = is_rotated,
-				.amplify_mask = texture_amplify_mask
+				.amplify_mask = mask
 			};
 
 			add_image_to_memory(spr.data[i], rect);
@@ -1117,6 +1123,19 @@ exp_real texture_atlas_set_amplificate_mask(gm_real mask)
 exp_real texture_atlas_get_amplificate_mask()
 {
 	return texture_atlas::texture_amplify_mask;
+}
+
+exp_real texture_atlas_set_amplificate_mask_frames(gm_real list)
+{
+	texture_atlas::texture_amplify_mask_frames.clear();
+	if (list != 0)
+	{
+		int size = gm::ds_list_size((int)list);
+		for (int i = 0; i < size; ++i)
+			texture_atlas::texture_amplify_mask_frames.push_back(
+				(uint)gm::ds_list_find_value((int)list, i) & ATLAS_BAND_ALL);
+	}
+	return gtrue;
 }
 
 exp_real texture_atlas_set_origin(gm_real id, gm_real x, gm_real y)
