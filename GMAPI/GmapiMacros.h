@@ -65,12 +65,12 @@
     __asm { push  ebp }\
     __asm { mov   ebp, esp }\
     \
-    __asm { mov   dword ptr ds:[0x00400804], edx }\
-    __asm { mov   dword ptr ds:[0x00400808], eax }\
+    __asm { mov   dword ptr ds:[0x00400804], eax }\
+    __asm { mov   dword ptr ds:[0x00400808], edx }\
     \
     __asm { mov   aNumberOfArgs, ecx }\
-    __asm { mov   aInstanceSelf, edx }\
-    __asm { mov   aInstanceOther, eax }\
+    __asm { mov   aInstanceSelf, eax }\
+    __asm { mov   aInstanceOther, edx }\
     \
     aFunction( aInstanceSelf, aInstanceOther, aArguments, aNumberOfArgs, aResult );\
     \
