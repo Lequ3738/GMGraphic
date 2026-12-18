@@ -445,20 +445,17 @@ namespace d3d
         HRESULT set_fvf(DWORD fvf)  { return dev()->SetFVF(fvf); }
         HRESULT draw_primitive(DWORD prim, DWORD count, DWORD start)
         { return dev()->DrawPrimitive((D3DPRIMITIVETYPE)prim, start, count); }
-        // Static read-only VB (freeze): MANAGED 池 —— 静态只读 VB 无需 DEFAULT 池,
-        // 且 MANAGED 自动跨设备 Reset 存活(gpart 四边形/系统 id VB/vertex_freeze 共用;
-        // WRITEONLY 在 MANAGED 下无意义, 一并去掉)。
+        // 静态只读 VB (freeze): D3D9Ex 不接受 MANAGED 池, 改 DEFAULT+DYNAMIC;
+        // gpart 四边形/系统 id VB/vertex_freeze 共用, 整段上传用 Lock+DISCARD。
         HRESULT create_vertex_buffer(UINT size, void** vb)
         {
-            return dev()->CreateVertexBuffer(size, 0, 0, D3DPOOL_MANAGED,
+            return dev()->CreateVertexBuffer(size, D3DUSAGE_DYNAMIC, 0, D3DPOOL_DEFAULT,
                 (IDirect3DVertexBuffer9**)vb, nullptr);
         }
         HRESULT upload_vertex_buffer(void* vb, const void* data, UINT size)
         {
             void* p = nullptr;
-            // MANAGED 池(见 create_vertex_buffer)走系统内存背板, 整段写入用普通 Lock
-            // 即可; D3DLOCK_DISCARD 是 DYNAMIC+DEFAULT 池的语义, 此处不适用。
-            HRESULT hr = ((IDirect3DVertexBuffer9*)vb)->Lock(0, size, &p, 0);
+            HRESULT hr = ((IDirect3DVertexBuffer9*)vb)->Lock(0, size, &p, D3DLOCK_DISCARD);
             if (FAILED(hr)) return hr;
             memcpy(p, data, size);
             return ((IDirect3DVertexBuffer9*)vb)->Unlock();
@@ -649,42 +646,48 @@ namespace d3d
         { return dev()->GetTexture(stage, (IDirect3DBaseTexture9**)tex); }
         HRESULT create_texture(UINT w, UINT h, UINT levels, DWORD usage, DWORD fmt, DWORD pool, void** out)
         {
+            // D3D9Ex 不接受 MANAGED 池: 单 mip 无 usage 的纹理改 DEFAULT+DYNAMIC。
+            if ((D3DPOOL)pool == D3DPOOL_MANAGED && levels == 1 && usage == 0)
+            {
+                usage = D3DUSAGE_DYNAMIC;
+                pool = D3DPOOL_DEFAULT;
+            }
             IDirect3DTexture9* tex = nullptr;
             // 现代头 CreateTexture 8 参(多共享句柄), 传 nullptr 即"不共享"的经典行为。
             HRESULT hr = dev()->CreateTexture(w, h, levels, usage, (D3DFORMAT)fmt, (D3DPOOL)pool, &tex, nullptr);
             if (SUCCEEDED(hr)) *out = tex;
             return hr;
         }
+        static UINT texture_pixel_bytes(DWORD fmt)
+        {
+            switch ((D3DFORMAT)fmt)
+            {
+            case D3DFMT_A8:               return 1;
+            case D3DFMT_A16B16G16R16F:    return 8;
+            case D3DFMT_A32B32G32R32F:    return 16;
+            default:                      return 4;
+            }
+        }
         HRESULT upload_texture(void* tex_, UINT w, UINT h, DWORD fmt, const void* px, UINT pitch)
         {
-            if (!load_d3dx9()) return E_FAIL;
-            IDirect3DTexture9* tex = (IDirect3DTexture9*)tex_;
-            IDirect3DSurface9* surf = nullptr;
-            HRESULT hr = tex->GetSurfaceLevel(0, &surf);
-            if (FAILED(hr)) return hr;
-            RECT r = { 0, 0, (LONG)w, (LONG)h };
-            hr = s_load_mem(surf, nullptr, &r, px, (D3DFORMAT)fmt, pitch,
-                            nullptr, &r, D3DX_FILTER_NONE, 0);
-            if (SUCCEEDED(hr)) tex->AddDirtyRect(&r);   // DEFAULT 池其实不必要, 但无害
-            surf->Release();
-            return hr;
+            return upload_texture_rect(tex_, 0, 0, w, h, fmt, px, pitch);
         }
-        // 图集子矩形上传: dst rect 由调用方指定, src 取整张源图。
+        // 整面/子矩形上传都直接锁纹理表面拷贝: 动态纹理锁 flags=0 保留其余像素,
+        // 避免 D3DXLoadSurfaceFromMemory 在动态表面上的未定义行为。
         HRESULT upload_texture_rect(void* tex_, UINT x, UINT y, UINT w, UINT h,
                                     DWORD fmt, const void* px, UINT pitch)
         {
-            if (!load_d3dx9()) return E_FAIL;
             IDirect3DTexture9* tex = (IDirect3DTexture9*)tex_;
-            IDirect3DSurface9* surf = nullptr;
-            HRESULT hr = tex->GetSurfaceLevel(0, &surf);
+            D3DLOCKED_RECT lr{};
+            HRESULT hr = tex->LockRect(0, &lr, nullptr, 0);
             if (FAILED(hr)) return hr;
-            RECT src = { 0, 0, (LONG)w, (LONG)h };
-            RECT dst = { (LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h) };
-            hr = s_load_mem(surf, nullptr, &dst, px, (D3DFORMAT)fmt, pitch,
-                            nullptr, &src, D3DX_FILTER_NONE, 0);
-            if (SUCCEEDED(hr)) tex->AddDirtyRect(&dst);
-            surf->Release();
-            return hr;
+            const UINT bpp = texture_pixel_bytes(fmt);
+            BYTE* dst = (BYTE*)lr.pBits + (size_t)y * lr.Pitch + (size_t)x * bpp;
+            const BYTE* src = (const BYTE*)px;
+            for (UINT row = 0; row < h; ++row)
+                memcpy(dst + (size_t)row * lr.Pitch, src + (size_t)row * pitch, (size_t)w * bpp);
+            tex->UnlockRect(0);
+            return S_OK;
         }
         void release(void* com)
         { if (com) ((IUnknown*)com)->Release(); }
