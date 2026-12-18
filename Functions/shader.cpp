@@ -5,6 +5,7 @@
 #include "texture_atlas.h"    // texture_atlas_on_device_recreated(整设备重建恢复)
 #include "vertex.h"           // vertex_on_device_recreated(同上)
 #include "gpart.h"            // gpart_reset_pre/post(设备 Reset 回调)
+#include "surface_depth.h"    // surface_depth_reset_pre(深度读回纹理)
 #include "xxhash.hpp"          // 用户 shader 缓存 key 哈希
 #include "../Librarys/buffer.h" // gm::buffer_* 函数指针(buffer 插件桥, vertex.cpp 同款)
 #include <cstring>
@@ -2089,6 +2090,7 @@ void gmgraphic_reset_pre()
 {
     current_texture = atlas::texture_info{};   // 丢弃挂起批(等价 end_draw 的收尾赋值)
     gpart_reset_pre();
+    surface_depth_reset_pre();
 }
 
 // SDF 内建着色器重建(源码是常量; 整设备重建后旧设备对象已消亡)。
@@ -2122,6 +2124,7 @@ static void rebuild_sdf_shaders()
 void gmgraphic_reset_post(bool recreated)
 {
     gpart_reset_post(recreated);
+    surface_depth_reset_post(recreated);
     if (!recreated)
         return;   // 同设备 Reset: MANAGED 纹理/着色器/声明自动存活, 无事可做
 

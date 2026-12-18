@@ -358,6 +358,7 @@
     <ClInclude Include="Functions\shader.h" />
     <ClInclude Include="Functions\vertex.h" />
     <ClInclude Include="Functions\gpart.h" />
+    <ClInclude Include="Functions\surface_depth.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Functions\draw_atlas.cpp" />
@@ -365,6 +366,7 @@
     <ClCompile Include="Functions\rich_text.cpp" />
     <ClCompile Include="Functions\vertex.cpp" />
     <ClCompile Include="Functions\gpart.cpp" />
+    <ClCompile Include="Functions\surface_depth.cpp" />
     <ClCompile Include="Functions\window.cpp" />
     <ClCompile Include="GMAPI\Gmapi3DGraphics.cpp" />
     <ClCompile Include="GMAPI\GmapiConsts.cpp" />
