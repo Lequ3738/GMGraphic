@@ -3,6 +3,8 @@
 #include "draw_atlas.h"
 #include "math_s.h"
 #include "parse_args.h"
+#include <algorithm>
+#include <cmath>
 
 static void draw_image(atlas::draw_info& info)
 {
@@ -292,6 +294,92 @@ void atlas::draw_sprite_general(uint id, uint subimg, int left, int top, int wid
 
 #undef GET_ATLAS
 
+// 按 GM8 平铺语义从 (x,y) 起按逻辑帧尺寸乘缩放步进覆盖房间范围, 只画与房间相交的块。
+static void draw_atlas_tiled(uint id, uint subimg, double x, double y, double xscale,
+	double yscale, d3dcolor color)
+{
+	try
+	{
+		texture_atlas::images* images = game_images.at(id);
+		if (images == nullptr || images->frames.empty())
+			return;
+
+		subimg = subimg % images->frames.size();
+		texture_atlas::images::sub_image* sub = images->frames.at(subimg).get();
+		if (sub == nullptr)  // 空白帧
+			return;
+
+		texture_atlas* atlas_ptr = game_texture_atlas.at(images->atlas_id).get();
+		if (atlas_ptr == nullptr)
+			throw std::runtime_error("Cannot find the texture atlas of this sprite.");
+
+		double step_x = std::abs((double)sub->texture_width * xscale);
+		double step_y = std::abs((double)sub->texture_height * yscale);
+		if (step_x < 0.000001 || step_y < 0.000001)
+			return;
+		if (gm::CGMAPI::GetCurrentRoomPtr() == nullptr)
+			return;
+
+		double room_w = gmapi->Properties.GetRoomWidth();
+		double room_h = gmapi->Properties.GetRoomHeight();
+
+		// 与 draw_image 的半像素偏移一致, 用来判断每块是否与房间相交
+		double off_l = -sub->orig_x * xscale - 0.5;
+		double off_r = ((double)sub->texture_width - sub->orig_x) * xscale - 0.5;
+		double off_t = -sub->orig_y * yscale - 0.5;
+		double off_b = ((double)sub->texture_height - sub->orig_y) * yscale - 0.5;
+		double min_off_x = std::min(off_l, off_r), max_off_x = std::max(off_l, off_r);
+		double min_off_y = std::min(off_t, off_b), max_off_y = std::max(off_t, off_b);
+
+		auto tile_range = [](double start, double step, double room, double min_off,
+			double max_off, long& first, long& last) {
+			first = 0;
+			last = 0;
+			if (start >= room)
+				return;
+			double count_d = std::ceil((room - start) / step);
+			if (count_d <= 0)
+				return;
+			last = (long)count_d;
+			if (start + max_off <= 0)
+				first = (long)std::floor((-max_off - start) / step) + 1;
+			if (start + min_off < room)
+			{
+				double end_d = std::ceil((room - min_off - start) / step);
+				if (end_d < last)
+					last = (long)end_d;
+			}
+			if (first < 0)
+				first = 0;
+			if (last < first)
+				last = first;
+		};
+
+		long x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+		tile_range(x, step_x, room_w, min_off_x, max_off_x, x0, x1);
+		tile_range(y, step_y, room_h, min_off_y, max_off_y, y0, y1);
+		if (x0 >= x1 || y0 >= y1)
+			return;
+
+		atlas::draw_info info = {
+			.atlas = *atlas_ptr, .images = *images, .sub_image = *sub,
+			.trans = {.xscale = xscale, .yscale = yscale},
+			.color_lt = color, .color_rt = color, .color_rb = color, .color_lb = color
+		};
+		for (long j = y0; j < y1; ++j)
+		{
+			double py = y + j * step_y;
+			for (long i = x0; i < x1; ++i)
+			{
+				info.trans.x = x + i * step_x;
+				info.trans.y = py;
+				draw_image(info);
+			}
+		}
+	}
+	transpond_catch("draw_atlas_tiled(uint, uint, double, double, double, double, d3dcolor)")
+}
+
 void atlas::force_draw_to_screen()
 {
 	try
@@ -552,6 +640,43 @@ exp_real atlas_draw_sprite_general(gm_real id, gm_real subimg, gm_real left, gm_
 	simple_catch("atlas_draw_sprite_general", gfalse)
 }
 
+exp_real atlas_draw_sprite_tiled(gm_real id, gm_real subimg, gm_real x, gm_real y)
+{
+	try
+	{
+		if (id < IMAGE_START_POSITION)
+		{
+			atlas::force_draw_to_screen();
+			gm::draw_sprite_tiled((int)id, (int)subimg, x, y);
+			return gtrue;
+		}
+
+		draw_atlas_tiled((uint)id, (uint)subimg, x, y, 1, 1, 0xFFFFFFFF);
+		return gtrue;
+	}
+	simple_catch("atlas_draw_sprite_tiled", gfalse)
+}
+
+exp_real atlas_draw_sprite_tiled_ext(gm_real id, gm_real subimg, gm_real x, gm_real y,
+	gm_real xscale, gm_real yscale, gm_real color, gm_real alpha)
+{
+	try
+	{
+		if (id < IMAGE_START_POSITION)
+		{
+			atlas::force_draw_to_screen();
+			gm::draw_sprite_tiled_ext((int)id, (int)subimg, x, y, xscale, yscale,
+				(int)color, alpha);
+			return gtrue;
+		}
+
+		draw_atlas_tiled((uint)id, (uint)subimg, x, y, xscale, yscale,
+			col_d3d((int)color, alpha));
+		return gtrue;
+	}
+	simple_catch("atlas_draw_sprite_tiled_ext", gfalse)
+}
+
 exp_real atlas_draw_background(gm_real id, gm_real x, gm_real y)
 {
 	try
@@ -699,6 +824,43 @@ exp_real atlas_draw_background_general(gm_real id, gm_real left, gm_real top,
 		return gtrue;
 	}
 	simple_catch("atlas_draw_background_general", gfalse)
+}
+
+exp_real atlas_draw_background_tiled(gm_real id, gm_real x, gm_real y)
+{
+	try
+	{
+		if (id < IMAGE_START_POSITION)
+		{
+			atlas::force_draw_to_screen();
+			gm::draw_background_tiled((int)id, x, y);
+			return gtrue;
+		}
+
+		draw_atlas_tiled((uint)id, 0, x, y, 1, 1, 0xFFFFFFFF);
+		return gtrue;
+	}
+	simple_catch("atlas_draw_background_tiled", gfalse)
+}
+
+exp_real atlas_draw_background_tiled_ext(gm_real id, gm_real x, gm_real y,
+	gm_real xscale, gm_real yscale, gm_real color, gm_real alpha)
+{
+	try
+	{
+		if (id < IMAGE_START_POSITION)
+		{
+			atlas::force_draw_to_screen();
+			gm::draw_background_tiled_ext((int)id, x, y, xscale, yscale,
+				(int)color, alpha);
+			return gtrue;
+		}
+
+		draw_atlas_tiled((uint)id, 0, x, y, xscale, yscale,
+			col_d3d((int)color, alpha));
+		return gtrue;
+	}
+	simple_catch("atlas_draw_background_tiled_ext", gfalse)
 }
 
 exp_real force_draw_to_screen()

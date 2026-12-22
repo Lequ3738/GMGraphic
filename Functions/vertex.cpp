@@ -574,8 +574,10 @@ static UINT prim_count(D3DPRIMITIVETYPE prim, size_t verts)
     }
 }
 
-// texture >= 0: bind GM texture id via texture_set_stage(0, ...); -1: leave stages alone.
-static void submit_impl(int buf, double primitive, double texture, size_t start_vert, size_t vert_count)
+// texture >= 0: bind native/virtual texture id via texture_set_stage(0, ...); -1: leave stages alone.
+// transform_atlas_uv: 提交前按 stage0 的图集 UV 变换烘焙 TEXCOORD0 逻辑 UV。
+static void submit_impl(int buf, double primitive, double texture, size_t start_vert,
+    size_t vert_count, bool transform_atlas_uv)
 {
     vertex::Buffer* b = buf_at(buf);
     if (!b) throw std::runtime_error("Invalid vertex buffer.");
@@ -586,6 +588,10 @@ static void submit_impl(int buf, double primitive, double texture, size_t start_
     if (!f || !f->ended) throw std::runtime_error("Invalid/unedited vertex format.");
     if (start_vert + vert_count > b->vert_count)
         throw std::runtime_error("Vertex range exceeds buffer contents.");
+    if (transform_atlas_uv && b->frozen)
+        throw std::runtime_error("vertex_submit_atlas does not support frozen buffers: "
+            "vertex_freeze clears the CPU copy needed for UV transform; use vertex_submit/vertex_submit_ext "
+            "with pre-baked atlas UVs instead.");
 
     D3DPRIMITIVETYPE prim = prim_type(primitive);
     UINT prims = prim_count(prim, vert_count);
@@ -614,8 +620,35 @@ static void submit_impl(int buf, double primitive, double texture, size_t start_
     }
     else
     {
-        D3DCheck(d3d::draw_primitive_up((DWORD)prim, prims,
-            b->data.data() + start_vert * f->stride, f->stride), 7);
+        const void* draw_data = b->data.data() + start_vert * f->stride;
+        std::vector<BYTE> transformed;
+        if (transform_atlas_uv && !texture_stage_is_identity(0))
+        {
+            vertex::Comp* tc = nullptr;
+            for (auto& c : f->comps)
+                if (c.kind == vertex::K_TEXCOORD && c.usage == 0) { tc = &c; break; }
+            if (tc)
+            {
+                float m[6];
+                texture_stage_get_uv_transform(0, m);
+                size_t bytes = vert_count * f->stride;
+                transformed.resize(bytes);
+                memcpy(transformed.data(), draw_data, bytes);
+                for (size_t i = 0; i < vert_count; ++i)
+                {
+                    BYTE* p = transformed.data() + i * f->stride + tc->offset;
+                    float u = 0, v = 0;
+                    memcpy(&u, p, sizeof(u));
+                    memcpy(&v, p + sizeof(u), sizeof(v));
+                    float nu = m[0] * u + m[1] * v + m[4];
+                    float nv = m[2] * u + m[3] * v + m[5];
+                    memcpy(p, &nu, sizeof(nu));
+                    memcpy(p + sizeof(nu), &nv, sizeof(nv));
+                }
+                draw_data = transformed.data();
+            }
+        }
+        D3DCheck(d3d::draw_primitive_up((DWORD)prim, prims, draw_data, f->stride), 7);
     }
 }   // engine_state 析构: 恢复引擎状态 + 释放引用
 
@@ -625,7 +658,7 @@ exp_real vertex_submit(double buf, double primitive, double texture)
     try
     {
         submit_impl((int)buf, primitive, texture, 0,
-            buf_at((int)buf) ? buf_at((int)buf)->vert_count : 0);
+            buf_at((int)buf) ? buf_at((int)buf)->vert_count : 0, false);
         return gtrue;
     }
     simple_catch("vertex_submit", gerror)
@@ -637,10 +670,35 @@ exp_real vertex_submit_ext(double buf, double primitive, double texture, double 
     try
     {
         submit_impl((int)buf, primitive, texture, (size_t)std::max((int)start, 0),
-            (size_t)std::max((int)count, 0));
+            (size_t)std::max((int)count, 0), false);
         return gtrue;
     }
     simple_catch("vertex_submit_ext", gerror)
+}
+
+exp_real vertex_submit_atlas(double buf, double primitive, double texture)
+{
+    if (!vtx_d3d9()) return gerror;
+    try
+    {
+        submit_impl((int)buf, primitive, texture, 0,
+            buf_at((int)buf) ? buf_at((int)buf)->vert_count : 0, true);
+        return gtrue;
+    }
+    simple_catch("vertex_submit_atlas", gerror)
+}
+
+exp_real vertex_submit_ext_atlas(double buf, double primitive, double texture,
+    double start, double count)
+{
+    if (!vtx_d3d9()) return gerror;
+    try
+    {
+        submit_impl((int)buf, primitive, texture, (size_t)std::max((int)start, 0),
+            (size_t)std::max((int)count, 0), true);
+        return gtrue;
+    }
+    simple_catch("vertex_submit_ext_atlas", gerror)
 }
 
 exp_real vertex_get_number(double buf)

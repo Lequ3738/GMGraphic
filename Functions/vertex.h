@@ -96,6 +96,10 @@ exp_real vertex_ubyte4(double x, double y, double z, double w);
 exp_real vertex_submit(double buf, double primitive, double texture);
 exp_real vertex_submit_ext(double buf, double primitive, double texture, double start, 
     double count);
+// 提交前把 TEXCOORD0 的逻辑 UV 按 stage0 的图集变换烘成图集 UV; 冻结缓冲无 CPU 数据会报错。
+exp_real vertex_submit_atlas(double buf, double primitive, double texture);
+exp_real vertex_submit_ext_atlas(double buf, double primitive, double texture, double start, 
+    double count);
 exp_real vertex_get_number(double buf);
 exp_real vertex_get_buffer_size(double buf);
 exp_real vertex_freeze(double buf);

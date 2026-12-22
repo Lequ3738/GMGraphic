@@ -231,7 +231,7 @@ void atlas::start_draw(void* texture, D3DFORMAT format)
 		if (texture == nullptr)
 			throw std::runtime_error("The texture atlas is null.");
 
-		vertex::begin(D3DPT_TRIANGLELIST, true);
+		vertex::begin(D3DPT_TRIANGLELIST, true, false, false);
 		current_texture = { texture, format };
 
 		// 积累时刻观感定格。仅 V9: V8 无自动 flush 钩子, 历史行为不快照。

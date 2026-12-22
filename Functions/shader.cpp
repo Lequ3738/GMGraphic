@@ -1399,6 +1399,118 @@ exp_real gpu_get_sampler_state_ext(double sampler, double state)
 }
 
 // ============================================================================
+// GM8 纹理状态桥接
+// 原生状态函数只写 stage0; 调用后补齐其余 stage 的采样器状态, 让 GMGraphic
+// 的 sampler 路径与图集绘制共享同一份状态。
+// ============================================================================
+
+static void sampler_state_all_stages(dword samp_state, dword value)
+{
+    for (dword s = 0; s < d3dcaps.max_tex_stages; ++s)
+        set_sampler_state_cfg(s, samp_state, value);
+}
+
+exp_real texture_state_set_interpolation(double linear)
+{
+    try
+    {
+        bool v = linear != 0.0;
+        gm::texture_set_interpolation(v);
+        dword f = v ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        sampler_state_all_stages(5, f);   // MAGFILTER
+        sampler_state_all_stages(6, f);   // MINFILTER
+        return gtrue;
+    }
+    simple_catch("texture_state_set_interpolation", gerror)
+}
+
+exp_real texture_state_set_blending(double blend)
+{
+    try
+    {
+        // GM8 原生设置 stage0 的纹理阶段混合操作, 图集批不覆盖这些状态
+        gm::texture_set_blending(blend != 0.0);
+        return gtrue;
+    }
+    simple_catch("texture_state_set_blending", gerror)
+}
+
+exp_real texture_state_set_repeat(double repeat)
+{
+    try
+    {
+        bool v = repeat != 0.0;
+        gm::texture_set_repeat(v ? 1.0 : 0.0);
+        dword mode = v ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
+        sampler_state_all_stages(1, mode);   // ADDRESSU
+        sampler_state_all_stages(2, mode);   // ADDRESSV
+        return gtrue;
+    }
+    simple_catch("texture_state_set_repeat", gerror)
+}
+
+// 虚拟 ID 解析到所属图集纹理; 空白帧返回 true 且 blank=true, 无效返回 false。
+static bool resolve_virtual_atlas_texture(double texid, bool& blank)
+{
+    blank = false;
+    auto it = game_textures.find((uint)texid);
+    if (it == game_textures.end())
+        return false;
+    if (it->second == nullptr)
+    {
+        blank = true;
+        return true;
+    }
+    auto img_it = game_images.find(it->second->image_id);
+    if (img_it == game_images.end() || img_it->second == nullptr)
+        return false;
+    auto atlas_it = game_texture_atlas.find(img_it->second->atlas_id);
+    if (atlas_it == game_texture_atlas.end() || atlas_it->second == nullptr)
+        return false;
+    return atlas_it->second->texture != nullptr;
+}
+
+exp_real texture_state_preload(double texid)
+{
+    try
+    {
+        if (texid < 0.0)
+            return gerror;
+        if (texid < (double)TEXTURE_START_POSITION)
+        {
+            gm::texture_preload((int)texid);
+            return gtrue;
+        }
+        bool blank = false;
+        if (!resolve_virtual_atlas_texture(texid, blank))
+            return gerror;
+        // 图集纹理常驻显存, 空白帧没有纹理, 两者都无需预加载
+        return gtrue;
+    }
+    simple_catch("texture_state_preload", gerror)
+}
+
+exp_real texture_state_set_priority(double texid, double prio)
+{
+    try
+    {
+        if (texid < 0.0)
+            return gerror;
+        if (texid < (double)TEXTURE_START_POSITION)
+        {
+            gm::texture_set_priority((int)texid, (int)prio);
+            return gtrue;
+        }
+        bool blank = false;
+        if (!resolve_virtual_atlas_texture(texid, blank))
+            return gerror;
+        // 图集纹理不参与 GM8 纹理缓存优先级表, 安全空操作
+        return gtrue;
+    }
+    simple_catch("texture_state_set_priority", gerror)
+}
+
+// ============================================================================
 // Fog(GMS2 的 gpu_set_fog, 扩展 mode/density 保留 D3D 控制)
 // ============================================================================
 
@@ -1555,19 +1667,106 @@ exp_real gpu_set_normal_auto(double state)
 // Primitives
 // ============================================================================
 
-// Begin drawing an extended primitive.
-void vertex::begin(D3DPRIMITIVETYPE primitive, bool textured)
+static bool g_vbuff_snapshot_uv = false;   // 当前批是否应用 stage UV 变换
+static bool g_flushing_atlas = false;      // 防止 vertex::end 与 atlas::end_draw 互调递归
+static float g_vbuff_uv[8][6];             // vertex::begin 时刻的 stage UV 变换快照
+static bool g_vbuff_uv_identity[8];        // 快照 stage 是否为单位阵
+static bool g_vbuff_pending_vertex = false; // 非自动递增路径: 当前槽是否已写入顶点
+
+static void flush_atlas_batch()
 {
+    if (g_flushing_atlas)
+        return;
+    g_flushing_atlas = true;
+    try
+    {
+        atlas::end_draw();
+    }
+    catch (...)
+    {
+        g_flushing_atlas = false;
+        throw;
+    }
+    g_flushing_atlas = false;
+}
+
+static bool primitive_from_gm(double primitive, D3DPRIMITIVETYPE& prim)
+{
+    switch ((int)primitive)
+    {
+        case 1: prim = D3DPT_POINTLIST; return true;
+        case 2: prim = D3DPT_LINELIST; return true;
+        case 3: prim = D3DPT_LINESTRIP; return true;
+        case 4: prim = D3DPT_TRIANGLELIST; return true;
+        case 5: prim = D3DPT_TRIANGLESTRIP; return true;
+        case 6: prim = D3DPT_TRIANGLEFAN; return true;
+        default: return false;
+    }
+}
+
+// 把快照的 stage UV 变换应用到当前批顶点; 只处理非单位阵 stage。
+static void apply_stage_uv_transforms(uint count)
+{
+    if (!g_vbuff_snapshot_uv)
+        return;
+    if (vbuff_use_ext)
+    {
+        for (uint i = 0; i < count && i < vb_count; ++i)
+        {
+            vert_ext& v = vbuff_ext_int[i];
+            for (int s = 0; s < 8; ++s)
+            {
+                if (g_vbuff_uv_identity[s])
+                    continue;
+                const float* m = g_vbuff_uv[s];
+                float u = v.uv[s * 2];
+                float w = v.uv[s * 2 + 1];
+                v.uv[s * 2] = m[0] * u + m[1] * w + m[4];
+                v.uv[s * 2 + 1] = m[2] * u + m[3] * w + m[5];
+            }
+        }
+    }
+    else if (!g_vbuff_uv_identity[0])
+    {
+        const float* m = g_vbuff_uv[0];
+        for (uint i = 0; i < count && i < vb_count; ++i)
+        {
+            vert_default& v = vbuff_default_int[i];
+            float u = v.uv[0];
+            float w = v.uv[1];
+            v.uv[0] = m[0] * u + m[1] * w + m[4];
+            v.uv[1] = m[2] * u + m[3] * w + m[5];
+        }
+    }
+}
+
+// Begin drawing an extended primitive.
+void vertex::begin(D3DPRIMITIVETYPE primitive, bool autoinc, bool clear_stages,
+    bool snapshot_uv)
+{
+    // 先快照再冲刷: atlas::end_draw 会清空 stage 绑定表, 冲刷前取到的才是调用方绑定。
+    if (snapshot_uv)
+    {
+        for (int s = 0; s < 8; ++s)
+        {
+            g_vbuff_uv_identity[s] = texture_stage_is_identity(s);
+            texture_stage_get_uv_transform(s, g_vbuff_uv[s]);
+        }
+        flush_atlas_batch();
+    }
+
     vbuff_c = 0;
-    vbuff_autoinc = textured;
+    vbuff_autoinc = autoinc;
     vbuff_prim = primitive;
     vbuff_use_struct = false;
+    g_vbuff_snapshot_uv = snapshot_uv;
+    g_vbuff_pending_vertex = false;
 
     // 不整块清零缓冲(高频批重开下为纯浪费): 绘制只读 vbuff_c 以内的顶点, 字段由
     // 写入方全量负责(push_vertex_2d / vertex::add / draw_vertex_ext); 唯一例外是
     // end() 的 count+1 尾顶点, 提交时单槽清零。首帧缓冲为零初始化(BSS), 行为不变。
 
-    if (!textured)
+    if (clear_stages)
     {
         // 自定义 shader 激活时绑白兜底(空采样器在可编程 PS 下采样为黑);
         // 无 shader 保持清空 —— FFP 原语义, 传统渲染零改动。
@@ -1575,26 +1774,45 @@ void vertex::begin(D3DPRIMITIVETYPE primitive, bool textured)
             texture_bind_white_stage0();
         else
             texture_clear_all();
+
+        if (snapshot_uv)
+            for (int s = 0; s < 8; ++s)
+                g_vbuff_uv_identity[s] = true;
     }
 }
 
 exp_real d3d_primitive_begin_ext(double primitive, double textured)
 {
-    D3DPRIMITIVETYPE prim = D3DPT_POINTLIST;
-    switch ((int)primitive)
+    try
     {
-        case 1: { prim = D3DPT_POINTLIST; } break;
-        case 2: { prim = D3DPT_LINELIST; } break;
-        case 3: { prim = D3DPT_LINESTRIP; } break;
-        case 4: { prim = D3DPT_TRIANGLELIST; } break;
-        case 5: { prim = D3DPT_TRIANGLESTRIP; } break;
-        case 6: { prim = D3DPT_TRIANGLEFAN; } break;
-        default: { return gerror; } break;
-    }
+        D3DPRIMITIVETYPE prim = D3DPT_POINTLIST;
+        if (!primitive_from_gm(primitive, prim))
+            return gerror;
 
-    vbuff_use_ext = true;
-    vertex::begin(prim, textured < 0.5);
-    return gtrue;
+        vbuff_use_ext = true;
+        vertex::begin(prim, textured < 0.5, textured >= 0.5, true);
+        return gtrue;
+    }
+    simple_catch("d3d_primitive_begin_ext", gerror)
+}
+
+// 绑定纹理到 stage0 后开始带纹理扩展图元。
+// 不清空其它 stage, 保留 shader 采样器绑定; 虚拟纹理的 UV 变换由 end() 自动应用。
+exp_real d3d_primitive_begin_ext_texture(double primitive, double texid)
+{
+    try
+    {
+        D3DPRIMITIVETYPE prim = D3DPT_POINTLIST;
+        if (!primitive_from_gm(primitive, prim))
+            return gerror;
+        if (texture_set_stage(0, texid) < 0.0)
+            return gerror;
+
+        vbuff_use_ext = true;
+        vertex::begin(prim, false, false, true);
+        return gtrue;
+    }
+    simple_catch("d3d_primitive_begin_ext_texture", gerror)
 }
 
 exp_real d3d_use_ext_vertex_format(gm_real use)
@@ -1619,6 +1837,7 @@ void vertex::add(float x, float y, float z, float nx, float ny, float nz, uint c
     vbuff_ext_int[vbuff_c].nz = nz;
     vbuff_ext_int[vbuff_c].c = col;
     vbuff_ext_int[vbuff_c].s = speccol;
+    g_vbuff_pending_vertex = true;
 
     if (vbuff_autoinc)
         vbuff_c++;
@@ -1644,6 +1863,7 @@ void vertex::add_tex(uint stage, float xtex, float ytex)
 
     vbuff_ext_int[vbuff_c].uv[ind] = xtex;
     vbuff_ext_int[vbuff_c].uv[ind + 1] = ytex;
+    g_vbuff_pending_vertex = true;
 }
 
 exp_real d3d_vertex_ext_tex(double stage, double xtex, double ytex)
@@ -1662,6 +1882,7 @@ void vertex::next()
             "extended primitives.", false);
     }
     vbuff_c++;
+    g_vbuff_pending_vertex = false;
 }
 
 exp_real d3d_vertex_ext_next()
@@ -1675,11 +1896,14 @@ void vertex::end()
 {
     try
     {
+        if (g_vbuff_snapshot_uv)
+            flush_atlas_batch();
+
         uint count = vbuff_c;
         if (!vbuff_autoinc && !vbuff_use_struct)
         {
-            // count+1 语义: 尾顶点是"进行中"的槽, 提交前单槽清零保持其全零行为。
-            if (vbuff_c < vb_count)
+            // count+1 语义: 最后写过顶点则保留该槽; 刚 next 过则清零空槽保持全零行为。
+            if (!g_vbuff_pending_vertex && vbuff_c < vb_count)
             {
                 if (vbuff_use_ext)
                     std::memset(&vbuff_ext_int[vbuff_c], 0, sizeof(vert_ext));
@@ -1707,6 +1931,8 @@ void vertex::end()
 
         if (prims < 1)
             return;
+
+        apply_stage_uv_transforms(count);
 
         if (!vbuff_usevs)
         {
@@ -1756,6 +1982,12 @@ exp_real draw_primitive_begin_ext(double primitive, double textured)
 }
 
 // 2D equivalent.
+exp_real draw_primitive_begin_ext_texture(double primitive, double texid)
+{
+    return d3d_primitive_begin_ext_texture(primitive, texid);
+}
+
+// 2D equivalent.
 // 缓冲不再整块清零后, 2D 版显式补写 z 与法线(FFP 裁剪/光照/镜面行为不变)。
 exp_real draw_vertex_ext(double x, double y, double col, double alpha,
     double speccol, double specalpha)
@@ -1769,6 +2001,7 @@ exp_real draw_vertex_ext(double x, double y, double col, double alpha,
 
     vbuff_ext_int[vbuff_c].c = col_d3d((int)col, alpha);
     vbuff_ext_int[vbuff_c].s = col_d3d((int)speccol, specalpha);
+    g_vbuff_pending_vertex = true;
 
     if (vbuff_autoinc)
         vbuff_c++;
