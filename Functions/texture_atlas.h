@@ -69,6 +69,9 @@ struct texture_atlas
 		using sub_image_ptr = std::unique_ptr<sub_image>;
 		std::vector<sub_image_ptr> frames;
 
+		// 逐帧对应的虚拟纹理 ID（含空白帧），用于资源销毁时清理 game_textures 与解析帧元数据
+		std::vector<uint> frame_texture_ids;
+
 		// draw_* 相关函数使用的 ID。
 		// 为了和 GM8 内部的 Sprite 和 Background ID 区分，从 100,000 开始计数。
 		uint image_id = 0;
@@ -84,6 +87,9 @@ struct texture_atlas
 
 	uint size = 0;							// 该纹理图集的边长
 	std::vector<uchar> data;				// 纹理图集的 ARGB 数据
+
+	// 缓存加载来源路径（不含扩展名）；data 清空后整设备重建靠它重新解码 .png
+	std::string source_path;
 
 	using images_ptr = std::unique_ptr<images>;
 	std::vector<images_ptr> images_list;	// 该纹理图集包含的图片
@@ -147,6 +153,13 @@ extern std::unordered_map<uint, texture_atlas::images::sub_image*> game_textures
 // 整设备重建后的图集纹理恢复(见 texture_atlas.cpp; GMDirectX9 reset 回调使用)。
 void texture_atlas_on_device_recreated();
 
+// 子图逻辑 UV [0,1] 到图集 UV 的仿射变换系数 [m00,m01,m10,m11,tx,ty]（内部助手，不导出）。
+void atlas_sub_image_uv_transform(const texture_atlas::images::sub_image& sub,
+	uint atlas_size, float out[6]);
+// 子图四角图集 UV [u0,v0..u3,v3]，顺序 TL,TR,BR,BL（内部助手，不导出）。
+void atlas_sub_image_uv_corners(const texture_atlas::images::sub_image& sub,
+	uint atlas_size, float out[8]);
+
 // ==================== Export Functions ====================
 exp_real texture_atlas_auto_start();
 exp_real texture_atlas_auto_add_file(gm_string file);
@@ -192,3 +205,15 @@ exp_real texture_atlas_set_amplificate_mask(gm_real mask);
 exp_real texture_atlas_get_amplificate_mask();
 exp_real texture_atlas_set_amplificate_mask_frames(gm_real list);
 exp_real texture_atlas_set_origin(gm_real id, gm_real x, gm_real y);
+
+exp_real texture_atlas_get_size(gm_real atlas_id);
+exp_real texture_get_atlas_size(gm_real texid);
+exp_real texture_get_frame(gm_real texid);
+exp_real atlas_texture_is_rotated(gm_real texid);
+exp_real atlas_texture_is_blank(gm_real texid);
+exp_real atlas_texture_get_xoffset(gm_real texid);
+exp_real atlas_texture_get_yoffset(gm_real texid);
+exp_real atlas_texture_get_info(gm_real texid);
+exp_real atlas_texture_get_uv_corners(gm_real texid, gm_real list_id);
+exp_real atlas_texture_get_uv_transform(gm_real texid, gm_real list_id);
+exp_real texture_exists(gm_real texid);

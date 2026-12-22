@@ -115,6 +115,8 @@ void shader_workflow_wait_finished();
 
 // 采样器 stage。绑纹理用 texture_set_stage(GMS2 同名); 参数控制用 gpu_set_tex*_ext(GMS2 gpu_* 家族)。
 exp_real texture_set_stage(double samp, double tex);
+// 同 texture_set_stage，但图集子纹理的 stage UV 变换恒为单位阵（调用方自行算好图集 UV）。
+exp_real texture_set_stage_raw(double samp, double tex);
 // GMS2 gpu_set_texfilter_ext, 参数扩展为 D3D 过滤值: 0=point/1=linear/2=anisotropic/3=none。
 exp_real gpu_set_texfilter_ext(double sampler, double filter);
 // GMS2 gpu_set_texrepeat_ext, 扩展 h/v 双轴寻址 + border 色(0→clamp, 否则 D3DTADDRESS_* 值)。
@@ -130,6 +132,11 @@ exp_real gpu_get_sampler_state_ext(double sampler, double state);               
 
 // 内部助手(不导出): 清空所有纹理 stage。
 void texture_clear_all();
+// 内部助手(不导出): 读取 stage 的逻辑 UV→图集 UV 仿射变换 [m00,m01,m10,m11,tx,ty]。
+// stage 无有效绑定时写出单位阵并返回 false。
+bool texture_stage_get_uv_transform(int stage, float out[6]);
+// 内部助手(不导出): stage 无绑定或 UV 变换为单位阵时返回 true。
+bool texture_stage_is_identity(int stage);
 // 内部助手(不导出): 自定义 shader 下无纹理图元的采样兜底 —— stage0 绑共享 1x1 白纹理,
 // 其余清空。固定管线对空采样器透传顶点色, 可编程 PS 的 tex2D 返回黑 → 绑白后退化为顶点色。
 void texture_bind_white_stage0();

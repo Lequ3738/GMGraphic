@@ -75,6 +75,8 @@ texture_atlas::~texture_atlas()
 			if (sub_image != nullptr)
 				game_textures.erase(sub_image->texture_id);
 		}
+		for (uint texture_id : images->frame_texture_ids)
+			game_textures.erase(texture_id);
 	}
 
 	if (texture == nullptr)
@@ -257,9 +259,12 @@ int texture_atlas::add_image(gm::sprite& spr)
 		images_ptr atlas_images = std::make_unique<images>(spr.width, spr.height,
 			std::vector<images::sub_image_ptr>(spr.frame_count()), image_id, id);
 		atlas_images->name = spr.name;
+		atlas_images->frame_texture_ids.resize(spr.frame_count());
 
 		for (uint i = 0; i < spr.frame_count(); ++i)
 		{
+			atlas_images->frame_texture_ids[i] = atlas_texture_id;
+
 			bool is_blank = is_blank_frame(spr, i);
 			if (is_blank)
 			{
@@ -542,6 +547,7 @@ std::vector<texture_atlas::images*> texture_atlas::load(path& file_path)
 			images_list[i] = std::make_unique<images>(image_width, image_height,
 				std::vector<images::sub_image_ptr>(frames_size), image_id, id);
 			images_list[i]->name = name;
+			images_list[i]->frame_texture_ids.resize(frames_size);
 
 			game_images[image_id] = images_list[i].get();
 			result.push_back(images_list[i].get());
@@ -550,6 +556,8 @@ std::vector<texture_atlas::images*> texture_atlas::load(path& file_path)
 
 			for (uint j = 0; j < frames_size; ++j)
 			{
+				images_list[i]->frame_texture_ids[j] = atlas_texture_id;
+
 				uint texture_left, texture_top, texture_width, texture_height;
 				int orig_x, orig_y;
 				bool is_rotated;
@@ -614,6 +622,10 @@ std::vector<texture_atlas::images*> texture_atlas::load(path& file_path)
 		D3DCheck(d3d::upload_texture(texture, width, height, D3DFMT_A8R8G8B8,
 			d3dimage.data(), width * 4), 1);
 
+		// 缓存加载后即只读，禁止继续 add_image/burn；整设备重建靠 source_path 重传
+		data.clear();
+		source_path = file_path.string();
+
 		return result;
 	}
 	transpond_catch("texture_atlas::load(path&)")
@@ -622,9 +634,41 @@ std::vector<texture_atlas::images*> texture_atlas::load(path& file_path)
 // ============================================================================
 // 整设备重建后的恢复(GMDirectX9 reset 回调 recreated 路径)。
 // 图集纹理为 MANAGED 池: 普通设备 Reset 自动存活; 整设备重建时随旧设备消亡。
-// 内存数据仍在(data 未清)的图集重新创建+上传; 已删内存数据的只读图集无法恢复
-// (纹理置空, 绘制时报 "Cannot find the texture atlas", 调用方需重新 texture_atlas_load)。
+// 内存数据仍在(data 未清)的图集重新创建+上传; 只读缓存图集从 source_path 重新
+// 解码 .png 重建纹理, 不重建 images/metadata; 无数据无路径则纹理置空。
 // ============================================================================
+static bool upload_atlas_png(texture_atlas& atlas, const std::string& png_path)
+{
+	std::vector<uchar> image, d3dimage;
+	uint width = 0, height = 0;
+	uint error = lodepng::decode(image, width, height, png_path);
+	if (error)
+		return false;
+
+	d3dimage.resize(image.size());
+	for (size_t i = 0; i + 3 < image.size(); i += 4)
+	{
+		d3dimage[i] = image[i + 2];
+		d3dimage[i + 1] = image[i + 1];
+		d3dimage[i + 2] = image[i];
+		d3dimage[i + 3] = image[i + 3];
+	}
+
+	void* texture = nullptr;
+	if (FAILED(d3d::create_texture(width, height, 1, 0, D3DFMT_A8R8G8B8,
+		D3DPOOL_MANAGED, &texture)))
+		return false;
+	if (FAILED(d3d::upload_texture(texture, width, height, D3DFMT_A8R8G8B8,
+		d3dimage.data(), width * 4)))
+	{
+		d3d::release(texture);
+		return false;
+	}
+
+	atlas.texture = texture;
+	return true;
+}
+
 void texture_atlas_on_device_recreated()
 {
     for (auto& kv : game_texture_atlas)
@@ -635,7 +679,103 @@ void texture_atlas_on_device_recreated()
         atlas.texture = nullptr;
         if (!atlas.data.empty())
             atlas.burn(false);   // 重建纹理并重传(不删内存数据)
+        else if (!atlas.source_path.empty())
+            upload_atlas_png(atlas, atlas.source_path + ".png");
     }
+}
+
+// 子图逻辑 UV [0,1] 到图集 UV 的仿射变换系数 [m00,m01,m10,m11,tx,ty]。
+// 非旋转: u'=(left+u*w)/size, v'=(top+v*h)/size;
+// 旋转: 逻辑 TL→(left+h,top), TR→(left+h,top+w), BR→(left,top+w), BL→(left,top)，均除以 size。
+void atlas_sub_image_uv_transform(const texture_atlas::images::sub_image& sub,
+	uint atlas_size, float out[6])
+{
+	const float s = atlas_size ? (float)atlas_size : 1.0f;
+	const float l = (float)sub.texture_left;
+	const float t = (float)sub.texture_top;
+	const float w = (float)sub.texture_width;
+	const float h = (float)sub.texture_height;
+
+	if (!sub.is_rotated)
+	{
+		out[0] = w / s; out[1] = 0.0f;
+		out[2] = 0.0f;  out[3] = h / s;
+		out[4] = l / s; out[5] = t / s;
+	}
+	else
+	{
+		out[0] = 0.0f;  out[1] = -h / s;
+		out[2] = w / s; out[3] = 0.0f;
+		out[4] = (l + h) / s; out[5] = t / s;
+	}
+}
+
+void atlas_sub_image_uv_corners(const texture_atlas::images::sub_image& sub,
+	uint atlas_size, float out[8])
+{
+	float m[6];
+	atlas_sub_image_uv_transform(sub, atlas_size, m);
+
+	// 顺序 TL, TR, BR, BL
+	out[0] = m[4];
+	out[1] = m[5];
+	out[2] = m[0] + m[4];
+	out[3] = m[2] + m[5];
+	out[4] = m[0] + m[1] + m[4];
+	out[5] = m[2] + m[3] + m[5];
+	out[6] = m[1] + m[4];
+	out[7] = m[3] + m[5];
+}
+
+static bool is_native_texture_id(gm_real texid)
+{
+	return texid >= 0.0 && texid < (gm_real)TEXTURE_START_POSITION;
+}
+
+struct virtual_texture_ref
+{
+	texture_atlas* atlas = nullptr;
+	texture_atlas::images* image = nullptr;
+	texture_atlas::images::sub_image* sub = nullptr;
+	uint frame = 0;
+	bool blank = false;
+};
+
+// 解析虚拟纹理 ID；game_textures 命中即有效，空白帧没有子图元数据。
+static bool resolve_virtual_texture(uint id, virtual_texture_ref& out)
+{
+	auto it = game_textures.find(id);
+	if (it == game_textures.end())
+		return false;
+
+	if (it->second == nullptr)
+	{
+		out.blank = true;
+		return true;
+	}
+
+	texture_atlas::images::sub_image* sub = it->second;
+	out.sub = sub;
+
+	auto img_it = game_images.find(sub->image_id);
+	if (img_it == game_images.end() || img_it->second == nullptr)
+		return false;
+	out.image = img_it->second;
+
+	auto atlas_it = game_texture_atlas.find(out.image->atlas_id);
+	if (atlas_it == game_texture_atlas.end() || atlas_it->second == nullptr)
+		return false;
+	out.atlas = atlas_it->second.get();
+
+	for (uint i = 0; i < out.image->frames.size(); ++i)
+	{
+		if (out.image->frames[i].get() == sub)
+		{
+			out.frame = i;
+			break;
+		}
+	}
+	return true;
 }
 
 // ==================== Export Functions ====================
@@ -1089,6 +1229,321 @@ exp_real texture_get_atlas_y(gm_real id)
 		return (gm_real)subimg->texture_top;
 	}
 	simple_catch("texture_get_atlas_y", -1)
+}
+
+exp_real texture_atlas_get_size(gm_real atlas_id)
+{
+	try
+	{
+		if (atlas_id < 0)
+			return -1;
+		auto it = game_texture_atlas.find((uint)atlas_id);
+		if (it == game_texture_atlas.end() || it->second == nullptr)
+			return -1;
+		return (gm_real)it->second->size;
+	}
+	simple_catch("texture_atlas_get_size", -1)
+}
+
+exp_real texture_get_atlas_size(gm_real texid)
+{
+	try
+	{
+		if (texid < 0 || is_native_texture_id(texid))
+			return -1;
+
+		virtual_texture_ref ref;
+		if (!resolve_virtual_texture((uint)texid, ref))
+			return -1;
+		if (ref.atlas == nullptr)
+			return 0;
+		return (gm_real)ref.atlas->size;
+	}
+	simple_catch("texture_get_atlas_size", -1)
+}
+
+exp_real texture_get_frame(gm_real texid)
+{
+	try
+	{
+		if (texid < 0 || is_native_texture_id(texid))
+			return -1;
+
+		virtual_texture_ref ref;
+		if (!resolve_virtual_texture((uint)texid, ref))
+			return -1;
+		return (gm_real)ref.frame;
+	}
+	simple_catch("texture_get_frame", -1)
+}
+
+exp_real atlas_texture_is_rotated(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return -1;
+		if (is_native_texture_id(texid))
+			return 0;
+
+		virtual_texture_ref ref;
+		if (!resolve_virtual_texture((uint)texid, ref))
+			return -1;
+		if (ref.blank || ref.sub == nullptr)
+			return 0;
+		return ref.sub->is_rotated ? 1 : 0;
+	}
+	simple_catch("atlas_texture_is_rotated", -1)
+}
+
+exp_real atlas_texture_is_blank(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return -1;
+		if (is_native_texture_id(texid))
+			return 0;
+
+		auto it = game_textures.find((uint)texid);
+		if (it == game_textures.end())
+			return -1;
+		return it->second == nullptr ? 1 : 0;
+	}
+	simple_catch("atlas_texture_is_blank", -1)
+}
+
+exp_real atlas_texture_get_xoffset(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return -1;
+		if (is_native_texture_id(texid))
+			return 0;
+
+		virtual_texture_ref ref;
+		if (!resolve_virtual_texture((uint)texid, ref))
+			return -1;
+		if (ref.blank || ref.sub == nullptr)
+			return 0;
+		return (gm_real)ref.sub->orig_x;
+	}
+	simple_catch("atlas_texture_get_xoffset", -1)
+}
+
+exp_real atlas_texture_get_yoffset(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return -1;
+		if (is_native_texture_id(texid))
+			return 0;
+
+		virtual_texture_ref ref;
+		if (!resolve_virtual_texture((uint)texid, ref))
+			return -1;
+		if (ref.blank || ref.sub == nullptr)
+			return 0;
+		return (gm_real)ref.sub->orig_y;
+	}
+	simple_catch("atlas_texture_get_yoffset", -1)
+}
+
+exp_real atlas_texture_get_info(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return -1;
+
+		bool native = is_native_texture_id(texid);
+		virtual_texture_ref ref;
+
+		if (!native && !resolve_virtual_texture((uint)texid, ref))
+			return -1;
+
+		int map = gm::ds_map_create();
+		auto put = [&](const char* key, double value) {
+			gm::ds_map_add(map, key, (gm_real)value);
+		};
+
+		if (native)
+		{
+			int tid = (int)texid;
+			bool exists = gmapi->GetDirect3DTexture(tid) != nullptr;
+			double w = 0, h = 0;
+			if (exists)
+			{
+				try { w = (double)gm::texture_get_width(tid); } catch (...) {}
+				try { h = gm::texture_get_height(tid); } catch (...) {}
+			}
+
+			put("valid", exists ? 1 : 0);
+			put("kind", 0);
+			put("texture_id", tid);
+			put("image_id", 0);
+			put("atlas_id", 0);
+			put("frame", 0);
+			put("atlas_size", 0);
+			put("rect_x", 0);
+			put("rect_y", 0);
+			put("rect_w", 0);
+			put("rect_h", 0);
+			put("logical_w", w);
+			put("logical_h", h);
+			put("rotated", 0);
+			put("orig_x", 0);
+			put("orig_y", 0);
+			put("blank", 0);
+			put("u0", 0); put("v0", 0);
+			put("u1", 1); put("v1", 0);
+			put("u2", 1); put("v2", 1);
+			put("u3", 0); put("v3", 1);
+			return (gm_real)map;
+		}
+
+		if (ref.blank || ref.sub == nullptr)
+		{
+			put("valid", 1);
+			put("kind", 2);
+			put("texture_id", texid);
+			put("image_id", 0);
+			put("atlas_id", 0);
+			put("frame", 0);
+			put("atlas_size", 0);
+			put("rect_x", 0);
+			put("rect_y", 0);
+			put("rect_w", 0);
+			put("rect_h", 0);
+			put("logical_w", 0);
+			put("logical_h", 0);
+			put("rotated", 0);
+			put("orig_x", 0);
+			put("orig_y", 0);
+			put("blank", 1);
+			put("u0", 0); put("v0", 0);
+			put("u1", 0); put("v1", 0);
+			put("u2", 0); put("v2", 0);
+			put("u3", 0); put("v3", 0);
+			return (gm_real)map;
+		}
+
+		const texture_atlas::images::sub_image& sub = *ref.sub;
+		float uv[8];
+		atlas_sub_image_uv_corners(sub, ref.atlas->size, uv);
+
+		put("valid", 1);
+		put("kind", 1);
+		put("texture_id", texid);
+		put("image_id", (double)ref.image->image_id);
+		put("atlas_id", (double)ref.atlas->id);
+		put("frame", (double)ref.frame);
+		put("atlas_size", (double)ref.atlas->size);
+		put("rect_x", (double)sub.texture_left);
+		put("rect_y", (double)sub.texture_top);
+		put("rect_w", (double)sub.texture_width);
+		put("rect_h", (double)sub.texture_height);
+		put("logical_w", (double)sub.texture_width);
+		put("logical_h", (double)sub.texture_height);
+		put("rotated", sub.is_rotated ? 1 : 0);
+		put("orig_x", (double)sub.orig_x);
+		put("orig_y", (double)sub.orig_y);
+		put("blank", 0);
+		put("u0", uv[0]); put("v0", uv[1]);
+		put("u1", uv[2]); put("v1", uv[3]);
+		put("u2", uv[4]); put("v2", uv[5]);
+		put("u3", uv[6]); put("v3", uv[7]);
+		return (gm_real)map;
+	}
+	simple_catch("atlas_texture_get_info", -1)
+}
+
+exp_real atlas_texture_get_uv_corners(gm_real texid, gm_real list_id)
+{
+	try
+	{
+		if (texid < 0 || list_id < 0)
+			return gfalse;
+
+		float uv[8] = {};
+		if (is_native_texture_id(texid))
+		{
+			uv[0] = 0; uv[1] = 0;
+			uv[2] = 1; uv[3] = 0;
+			uv[4] = 1; uv[5] = 1;
+			uv[6] = 0; uv[7] = 1;
+		}
+		else
+		{
+			virtual_texture_ref ref;
+			if (!resolve_virtual_texture((uint)texid, ref))
+				return gfalse;
+			if (!ref.blank && ref.sub != nullptr)
+			{
+				if (ref.atlas == nullptr)
+					return gfalse;
+				atlas_sub_image_uv_corners(*ref.sub, ref.atlas->size, uv);
+			}
+		}
+
+		gm::ds_list_clear((int)list_id);
+		for (int i = 0; i < 8; ++i)
+			gm::ds_list_add((int)list_id, (gm_real)uv[i]);
+		return gtrue;
+	}
+	simple_catch("atlas_texture_get_uv_corners", gfalse)
+}
+
+exp_real atlas_texture_get_uv_transform(gm_real texid, gm_real list_id)
+{
+	try
+	{
+		if (texid < 0 || list_id < 0)
+			return gfalse;
+
+		float m[6] = {};
+		if (is_native_texture_id(texid))
+		{
+			m[0] = 1; m[1] = 0;
+			m[2] = 0; m[3] = 1;
+			m[4] = 0; m[5] = 0;
+		}
+		else
+		{
+			virtual_texture_ref ref;
+			if (!resolve_virtual_texture((uint)texid, ref))
+				return gfalse;
+			if (!ref.blank && ref.sub != nullptr)
+			{
+				if (ref.atlas == nullptr)
+					return gfalse;
+				atlas_sub_image_uv_transform(*ref.sub, ref.atlas->size, m);
+			}
+		}
+
+		gm::ds_list_clear((int)list_id);
+		for (int i = 0; i < 6; ++i)
+			gm::ds_list_add((int)list_id, (gm_real)m[i]);
+		return gtrue;
+	}
+	simple_catch("atlas_texture_get_uv_transform", gfalse)
+}
+
+exp_real texture_exists(gm_real texid)
+{
+	try
+	{
+		if (texid < 0)
+			return gfalse;
+		if (is_native_texture_id(texid))
+			return gmapi->GetDirect3DTexture((int)texid) != nullptr ? gtrue : gfalse;
+
+		auto it = game_textures.find((uint)texid);
+		return (it != game_textures.end() && it->second != nullptr) ? gtrue : gfalse;
+	}
+	simple_catch("texture_exists", gfalse)
 }
 
 #pragma endregion

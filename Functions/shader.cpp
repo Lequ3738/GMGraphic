@@ -1074,29 +1074,149 @@ exp_real shader_set_uniform_matrix(double h, double mtx_type, double size)
 // Sampler stages(GMS2 gpu_set_tex*_ext 家族)
 // ============================================================================
 
-// 绑定纹理到采样器(GMS2 texture_set_stage 同名)。tex < 0 清空该 stage。
-exp_real texture_set_stage(double samp, double tex)
+// 每 stage 的绑定影子表：记录纹理来源与逻辑 UV 到图集 UV 的仿射变换。
+// kind: 0=native, 1=atlas_view；uv: [m00,m01,m10,m11,tx,ty]。
+struct stage_binding
+{
+    void* texture = nullptr;
+    int kind = 0;
+    int source_texid = -1;
+    float uv[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    bool valid = false;
+};
+
+static constexpr int STAGE_BINDING_COUNT = 8;
+static constexpr float k_identity_uv[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+static stage_binding g_stage_bindings[STAGE_BINDING_COUNT];
+
+static void stage_binding_reset(uint s)
+{
+    if (s < (uint)STAGE_BINDING_COUNT)
+        g_stage_bindings[s] = stage_binding{};
+}
+
+static void stage_binding_clear_all()
+{
+    for (int i = 0; i < STAGE_BINDING_COUNT; i++)
+        g_stage_bindings[i] = stage_binding{};
+}
+
+static void stage_binding_set(uint s, void* texture, int kind, int source_texid,
+    const float uv[6])
+{
+    if (s >= (uint)STAGE_BINDING_COUNT)
+        return;
+    stage_binding& b = g_stage_bindings[s];
+    b.texture = texture;
+    b.kind = kind;
+    b.source_texid = source_texid;
+    memcpy(b.uv, uv, sizeof(b.uv));
+    b.valid = true;
+}
+
+static double set_stage_impl(double samp, double tex, bool apply_uv)
 {
     uint s = (uint)samp;
 
     if (s >= d3dcaps.max_tex_stages)
         return gerror;
-    
+
     if (tex < 0.0)
     {
+        stage_binding_reset(s);
         d3dcheck(d3d::set_texture(s, nullptr));
     }
-    else
+
+    if (tex < (double)TEXTURE_START_POSITION)
     {
         void* t = (void*)gmapi->GetDirect3DTexture((int)tex);   // 不透明: 不直接调它的方法
 
         if (t == nullptr)
             return gerror;
 
-        d3dcheck(d3d::set_texture(s, t));
+        HRESULT hr = d3d::set_texture(s, t);
+        if (SUCCEEDED(hr))
+            stage_binding_set(s, t, 0, (int)tex, k_identity_uv);
+        return (hr == D3D_OK) ? gtrue : gfalse;
     }
 
-    return gtrue;
+    uint id = (uint)tex;
+    auto it = game_textures.find(id);
+    if (it == game_textures.end() || it->second == nullptr)
+    {
+        stage_binding_reset(s);
+        d3d::set_texture(s, nullptr);
+        return gerror;
+    }
+
+    texture_atlas::images::sub_image* sub = it->second;
+    texture_atlas* atlas = nullptr;
+    auto img_it = game_images.find(sub->image_id);
+    if (img_it != game_images.end() && img_it->second != nullptr)
+    {
+        auto atlas_it = game_texture_atlas.find(img_it->second->atlas_id);
+        if (atlas_it != game_texture_atlas.end() && atlas_it->second != nullptr)
+            atlas = atlas_it->second.get();
+    }
+
+    if (atlas == nullptr || atlas->texture == nullptr)
+    {
+        stage_binding_reset(s);
+        d3d::set_texture(s, nullptr);
+        return gerror;
+    }
+
+    float uv[6];
+    if (apply_uv)
+        atlas_sub_image_uv_transform(*sub, atlas->size, uv);
+    else
+        memcpy(uv, k_identity_uv, sizeof(uv));
+
+    HRESULT hr = d3d::set_texture(s, atlas->texture);
+    if (SUCCEEDED(hr))
+        stage_binding_set(s, atlas->texture, 1, (int)id, uv);
+    return (hr == D3D_OK) ? gtrue : gfalse;
+}
+
+// 绑定纹理到采样器(GMS2 texture_set_stage 同名)。tex < 0 清空该 stage。
+// 虚拟 ID 绑所属图集纹理并记录子图 UV 变换；空白/无效返回 gerror 并清空绑定。
+exp_real texture_set_stage(double samp, double tex)
+{
+    return set_stage_impl(samp, tex, true);
+}
+
+exp_real texture_set_stage_raw(double samp, double tex)
+{
+    return set_stage_impl(samp, tex, false);
+}
+
+bool texture_stage_get_uv_transform(int stage, float out[6])
+{
+    if (out == nullptr)
+        return false;
+    if (stage < 0 || stage >= STAGE_BINDING_COUNT || !g_stage_bindings[stage].valid)
+    {
+        memcpy(out, k_identity_uv, sizeof(float) * 6);
+        return false;
+    }
+    memcpy(out, g_stage_bindings[stage].uv, sizeof(float) * 6);
+    return true;
+}
+
+bool texture_stage_is_identity(int stage)
+{
+    if (stage < 0 || stage >= STAGE_BINDING_COUNT)
+        return true;
+    const stage_binding& b = g_stage_bindings[stage];
+    if (!b.valid)
+        return true;
+    for (int i = 0; i < 6; i++)
+    {
+        float d = b.uv[i] - k_identity_uv[i];
+        if (d > 1e-6f || d < -1e-6f)
+            return false;
+    }
+    return true;
 }
 
 // 内部助手(不导出): 清空所有纹理 stage(替代旧 d3d_set_tex_all)。
@@ -1104,6 +1224,7 @@ void texture_clear_all()
 {
     for (uint i = 0; i < d3dcaps.max_tex_stages; i++)
         d3d::set_texture(i, nullptr);
+    stage_binding_clear_all();
 }
 
 // 共享 1x1 白纹理: 自定义 shader 下无纹理图元的采样兜底 —— 可编程 PS 对空采样器
@@ -1114,6 +1235,7 @@ static void* s_white_tex = nullptr;
 
 void texture_bind_white_stage0()
 {
+    stage_binding_clear_all();
     for (uint i = 1; i < d3dcaps.max_tex_stages; i++)
         d3d::set_texture(i, nullptr);
 
@@ -1132,6 +1254,8 @@ void texture_bind_white_stage0()
 
     d3d::set_texture(0, s_white_tex);   // 创建失败时为 null → DX9+GMDirectX9 下由
                                         // SetTexture_wrap 白像素兜底再接一层
+    if (s_white_tex != nullptr)
+        stage_binding_set(0, s_white_tex, 0, -1, k_identity_uv);
 }
 
 // 采样器基础过滤(GMS2 gpu_set_texfilter_ext, 参数扩展为 D3D 过滤值)。
