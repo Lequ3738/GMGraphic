@@ -119,7 +119,8 @@ exp_real texture_set_stage(double samp, double tex);
 exp_real texture_set_stage_raw(double samp, double tex);
 
 // ---- GM8 纹理状态桥接: 先转调原生函数, 再同步 GMGraphic 采样器/图集路径 ----
-// 原生 texture_set_interpolation/repeat 只写 stage0, 这里补齐其余 stage 的采样器状态。
+// 原生 texture_set_interpolation/repeat 只写 stage0, 这里补齐其余 stage 的采样器状态;
+// gpu_set_texfilter_ext 等显式设置过的 stage 在全局写入后按原值回放, 显式优先于全局。
 exp_real texture_state_set_interpolation(double linear);
 exp_real texture_state_set_blending(double blend);
 exp_real texture_state_set_repeat(double repeat);
@@ -177,13 +178,16 @@ exp_real gpu_set_normal_auto(double state);     // 自动归一化法线(GMS2 �
 exp_real d3d_use_ext_vertex_format(gm_real use);
 exp_real d3d_primitive_begin_ext(double primitive, double textured);
 // 绑定 texid 到 stage0 后开始带纹理扩展图元; 虚拟 ID 的 UV 变换由 vertex::end 自动应用。
+// _raw 版本 stage0 恒为单位阵, 顶点 UV 原样透传给 shader。
 exp_real d3d_primitive_begin_ext_texture(double primitive, double texid);
+exp_real d3d_primitive_begin_ext_texture_raw(double primitive, double texid);
 exp_real d3d_vertex_ext(double x, double y, double z, double nx, double ny, double nz, double col, double alpha, double speccol, double specalpha);
 exp_real d3d_vertex_ext_tex(double set, double xtex, double ytex);
 exp_real d3d_vertex_ext_next();
 exp_real d3d_primitive_end_ext();
 exp_real draw_primitive_begin_ext(double primitive, double textured);
 exp_real draw_primitive_begin_ext_texture(double primitive, double texid);
+exp_real draw_primitive_begin_ext_texture_raw(double primitive, double texid);
 exp_real draw_vertex_ext(double x, double y, double col, double alpha, double speccol, double specalpha);
 exp_real draw_vertex_ext_tex(double set, double xtex, double ytex);
 exp_real draw_vertex_ext_next();

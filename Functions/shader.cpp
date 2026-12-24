@@ -1288,6 +1288,39 @@ static HRESULT get_sampler_state_cfg(dword s, dword samp_state, dword* v)
     return d3d::get_tex_stage_state(s, g_samp_state_to_tss[samp_state - 1], v);
 }
 
+// 显式 per-stage 过滤/寻址标记: 由 gpu_set_texfilter_ext / gpu_set_texrepeat_ext /
+// gpu_set_sampler_state_ext 写入, 全局 texture_set_interpolation / texture_set_repeat
+// 写完所有 stage 后按原值回放一次并清标记, 显式设置优先于全局状态。
+static constexpr int SAMP_EXPLICIT_STAGES = 8;
+static constexpr int SAMP_EXPLICIT_STATES = 12;
+static bool  g_samp_explicit_on[SAMP_EXPLICIT_STAGES][SAMP_EXPLICIT_STATES];
+static dword g_samp_explicit_val[SAMP_EXPLICIT_STAGES][SAMP_EXPLICIT_STATES];
+
+static bool samp_state_global_overridable(dword state)
+{
+    return state == 1 || state == 2 || state == 5 || state == 6;
+}
+
+static void mark_sampler_explicit(dword s, dword state, dword value)
+{
+    if (s >= SAMP_EXPLICIT_STAGES || !samp_state_global_overridable(state))
+        return;
+    g_samp_explicit_on[s][state] = true;
+    g_samp_explicit_val[s][state] = value;
+}
+
+static void replay_sampler_explicit(dword state)
+{
+    for (dword s = 0; s < SAMP_EXPLICIT_STAGES && s < d3dcaps.max_tex_stages; ++s)
+    {
+        if (g_samp_explicit_on[s][state])
+        {
+            set_sampler_state_cfg(s, state, g_samp_explicit_val[s][state]);
+            g_samp_explicit_on[s][state] = false;
+        }
+    }
+}
+
 exp_real gpu_set_texfilter_ext(double sampler, double filter)
 {
     dword s = (dword)sampler;
@@ -1308,6 +1341,8 @@ exp_real gpu_set_texfilter_ext(double sampler, double filter)
     if ((D3D_OK == set_sampler_state_cfg(s, 5, f))
         && (D3D_OK == set_sampler_state_cfg(s, 6, f)))
     {
+        mark_sampler_explicit(s, 5, f);
+        mark_sampler_explicit(s, 6, f);
         return gtrue;
     }
 
@@ -1332,7 +1367,13 @@ exp_real gpu_set_texrepeat_ext(double sampler, double h, double v, double border
     HRESULT hr = set_sampler_state_cfg(s, 1, u);
     if (SUCCEEDED(hr)) hr = set_sampler_state_cfg(s, 2, w);
     if (SUCCEEDED(hr)) hr = set_sampler_state_cfg(s, 4, col_d3d((int)border_col, 1.0));
-    return SUCCEEDED(hr) ? gtrue : gfalse;
+    if (SUCCEEDED(hr))
+    {
+        mark_sampler_explicit(s, 1, u);
+        mark_sampler_explicit(s, 2, w);
+        return gtrue;
+    }
+    return gfalse;
 }
 
 // 各向异性过滤级别(GMS2 gpu_set_tex_max_aniso_ext)。值: 1,2,4,8,16。1=无, 默认 1。
@@ -1386,7 +1427,12 @@ exp_real gpu_set_sampler_state_ext(double sampler, double state, double value)
     dword s = (dword)sampler;
     if (s >= d3dcaps.max_tex_stages) return gerror;
     HRESULT hr = set_sampler_state_cfg(s, (dword)state, (dword)value);
-    return SUCCEEDED(hr) ? gtrue : gfalse;
+    if (SUCCEEDED(hr))
+    {
+        mark_sampler_explicit(s, (dword)state, (dword)value);
+        return gtrue;
+    }
+    return gfalse;
 }
 
 exp_real gpu_get_sampler_state_ext(double sampler, double state)
@@ -1401,7 +1447,8 @@ exp_real gpu_get_sampler_state_ext(double sampler, double state)
 // ============================================================================
 // GM8 纹理状态桥接
 // 原生状态函数只写 stage0; 调用后补齐其余 stage 的采样器状态, 让 GMGraphic
-// 的 sampler 路径与图集绘制共享同一份状态。
+// 的 sampler 路径与图集绘制共享同一份状态。显式设置过过滤/寻址的 stage
+// 在全局写入后按原值回放并清标记。
 // ============================================================================
 
 static void sampler_state_all_stages(dword samp_state, dword value)
@@ -1419,6 +1466,8 @@ exp_real texture_state_set_interpolation(double linear)
         dword f = v ? D3DTEXF_LINEAR : D3DTEXF_POINT;
         sampler_state_all_stages(5, f);   // MAGFILTER
         sampler_state_all_stages(6, f);   // MINFILTER
+        replay_sampler_explicit(5);
+        replay_sampler_explicit(6);
         return gtrue;
     }
     simple_catch("texture_state_set_interpolation", gerror)
@@ -1444,6 +1493,8 @@ exp_real texture_state_set_repeat(double repeat)
         dword mode = v ? D3DTADDRESS_WRAP : D3DTADDRESS_CLAMP;
         sampler_state_all_stages(1, mode);   // ADDRESSU
         sampler_state_all_stages(2, mode);   // ADDRESSV
+        replay_sampler_explicit(1);
+        replay_sampler_explicit(2);
         return gtrue;
     }
     simple_catch("texture_state_set_repeat", gerror)
@@ -1797,15 +1848,16 @@ exp_real d3d_primitive_begin_ext(double primitive, double textured)
 }
 
 // 绑定纹理到 stage0 后开始带纹理扩展图元。
-// 不清空其它 stage, 保留 shader 采样器绑定; 虚拟纹理的 UV 变换由 end() 自动应用。
-exp_real d3d_primitive_begin_ext_texture(double primitive, double texid)
+// 不清空其它 stage, 保留 shader 采样器绑定; apply_uv 为真时虚拟纹理的 UV 变换由 end() 自动应用,
+// 为假时以单位阵绑定, 顶点 UV 原样透传 (shader 把 TEXCOORD0 当语义数据时用)。
+static gm_real d3d_primitive_begin_ext_texture_impl(double primitive, double texid, bool apply_uv)
 {
     try
     {
         D3DPRIMITIVETYPE prim = D3DPT_POINTLIST;
         if (!primitive_from_gm(primitive, prim))
             return gerror;
-        if (texture_set_stage(0, texid) < 0.0)
+        if (set_stage_impl(0, texid, apply_uv) < 0.0)
             return gerror;
 
         vbuff_use_ext = true;
@@ -1813,6 +1865,16 @@ exp_real d3d_primitive_begin_ext_texture(double primitive, double texid)
         return gtrue;
     }
     simple_catch("d3d_primitive_begin_ext_texture", gerror)
+}
+
+exp_real d3d_primitive_begin_ext_texture(double primitive, double texid)
+{
+    return d3d_primitive_begin_ext_texture_impl(primitive, texid, true);
+}
+
+exp_real d3d_primitive_begin_ext_texture_raw(double primitive, double texid)
+{
+    return d3d_primitive_begin_ext_texture_impl(primitive, texid, false);
 }
 
 exp_real d3d_use_ext_vertex_format(gm_real use)
@@ -1985,6 +2047,12 @@ exp_real draw_primitive_begin_ext(double primitive, double textured)
 exp_real draw_primitive_begin_ext_texture(double primitive, double texid)
 {
     return d3d_primitive_begin_ext_texture(primitive, texid);
+}
+
+// 2D equivalent, stage0 按单位阵绑定 (不烘焙图集 UV 变换)。
+exp_real draw_primitive_begin_ext_texture_raw(double primitive, double texid)
+{
+    return d3d_primitive_begin_ext_texture_raw(primitive, texid);
 }
 
 // 2D equivalent.
