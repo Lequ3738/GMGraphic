@@ -13,7 +13,7 @@
 该扩展增强了 GameMaker 8.0 的图形绘制功能。包括但不限于如下功能：
 - 基于 DirectX 8 中 Shader Model 1.4 的**像素着色器**和**顶点着色器**功能。
 - 若和 [GMDirectX9](https://github.com/Lequ3738/GMDirectX9) 插件一起使用，最高可支持 SM3.0 的**像素着色器**和**顶点着色器**功能，并支持编写 HLSL 代码。
-- 与现代 GameMaker 相同的**自定义顶点格式**和**顶点缓冲区**功能（DX9 模式）。
+- 与现代 GameMaker 相同的**自定义顶点格式**和**顶点缓冲区**功能（DX9 模式），还有带深度缓冲的表面（DX9 模式）。
 - 更多的**渲染控制**，**多重纹理**和**扩展图元**功能。
 - 基于**纹理图集**的图像绘制功能。应用于各大主流游戏引擎，能有效减少 DrawCall 开销，大幅提高绘制效率。
 - 基于 [SDF](https://mapbox.github.io/tiny-sdf/)（Signed Distance Field, 有向距离场）算法的**多语言字体绘制**功能。目前广泛应用于 Unity 的 TextMeshPro 和其他各大游戏引擎的字体渲染系统。该算法的特点有：

@@ -13,7 +13,7 @@ English | [中文](README.md)
 This extension enhances the graphics drawing capabilities of GameMaker 8.0, including but not limited to:
 - **Pixel shader** and **vertex shader** support based on Shader Model 1.4 in DirectX 8.
 - When used together with the [GMDirectX9](https://github.com/Lequ3738/GMDirectX9) plugin, supports **pixel shaders** and **vertex shaders** up to SM3.0, as well as writing HLSL code.
-- **Custom vertex formats** and **vertex buffers** identical to modern GameMaker (DX9 mode).
+- **Custom vertex formats** and **vertex buffers** identical to modern GameMaker (DX9 mode), plus surfaces with depth buffers (DX9 mode).
 - More **render control**, **multi-texturing** and **extended primitives**.
 - Image drawing based on **texture atlases**. Used by all major game engines, this effectively reduces DrawCall overhead and greatly improves drawing efficiency.
 - **Multi-language font drawing** based on the [SDF](https://mapbox.github.io/tiny-sdf/) (Signed Distance Field) algorithm. It is widely used in Unity's TextMeshPro and the font rendering systems of other major game engines. Its characteristics:
