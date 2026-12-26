@@ -359,6 +359,7 @@
     <ClInclude Include="Functions\vertex.h" />
     <ClInclude Include="Functions\gpart.h" />
     <ClInclude Include="Functions\surface_depth.h" />
+    <ClInclude Include="Functions\sprite_batch.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="Functions\draw_atlas.cpp" />
@@ -367,6 +368,7 @@
     <ClCompile Include="Functions\vertex.cpp" />
     <ClCompile Include="Functions\gpart.cpp" />
     <ClCompile Include="Functions\surface_depth.cpp" />
+    <ClCompile Include="Functions\sprite_batch.cpp" />
     <ClCompile Include="Functions\window.cpp" />
     <ClCompile Include="GMAPI\Gmapi3DGraphics.cpp" />
     <ClCompile Include="GMAPI\GmapiConsts.cpp" />
